@@ -1,4 +1,4 @@
-"""Bend Morning Market Pulse: builds index.html from mortgage rates and Redfin Data Center CSVs."""
+"""Bend Morning Market Pulse: builds index.html from FRED and Redfin Data Center CSVs."""
 import csv
 import html
 import io
@@ -9,7 +9,6 @@ from datetime import date, datetime, timedelta, timezone
 
 ZIPS = ["97701", "97702", "97703"]
 FRED = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
-MND_LINK = "https://www.mortgagenewsdaily.com/mortgage-rates/mnd"  # linked only, never fetched
 REDFIN = "https://redfin-public-data.s3.us-west-2.amazonaws.com/redfin_data_center/"
 MARKET = REDFIN + "housing_market/monthly/all_zips.csv"  # all residential
 DROPS = REDFIN + "price_drops/monthly/all_zips.csv"
@@ -58,24 +57,11 @@ def num(value):
         return None
 
 
-def fred_series(series, back):
-    """Latest value, change over `back` observations, and date. Blank days (holidays) are skipped."""
+def mortgage(series):
     with open_text(FRED + series) as f:
         rows = [(r["observation_date"], num(r[series])) for r in csv.DictReader(f)]
     rows = [r for r in rows if r[1] is not None]
-    return rows[-1][1], rows[-1][1] - rows[-1 - back][1], rows[-1][0]
-
-
-def fetch_rates():
-    """(name, value, change, span, as-of date) for each rate box."""
-    series = [("MORTGAGE30US", "30-yr fixed (weekly)", 4, "4 wk"),
-              ("MORTGAGE15US", "15-yr fixed (weekly)", 4, "4 wk"),
-              ("DGS10", "10-yr Treasury (daily)", 1, "1 day")]
-    out = []
-    for code, name, back, span in series:
-        value, change, as_of = fred_series(code, back)
-        out.append((name, value, change, span, as_of))
-    return out
+    return {"date": rows[-1][0], "rate": rows[-1][1], "change": rows[-1][1] - rows[-5][1]}
 
 
 def zip_rows(url):
@@ -183,14 +169,14 @@ def pacific_now():
     return local.strftime("%b %d, %Y %I:%M %p ") + ("PDT" if dst else "PST")
 
 
-def rate_box(name, value, change, span, as_of):
-    c = round(change, 2)
+def rate_box(name, m):
+    c = round(m["change"], 2)
     cls, mark = ("up", "▲") if c > 0 else ("down", "▼") if c < 0 else ("flat", "■")
-    return (f'<div class="rate"><small>{name}</small><strong>{value:.2f}%</strong>'
-            f'<span class="{cls}">{mark} {abs(c):.2f} pt / {span}</span><br><small>as of {as_of}</small></div>')
+    return (f'<div class="rate"><small>{name} fixed</small><strong>{m["rate"]:.2f}%</strong>'
+            f'<span class="{cls}">{mark} {abs(c):.2f} pt / 4 wk</span></div>')
 
 
-def render(rates, end, data):
+def render(r30, r15, end, data):
     cards = ""
     for z in ZIPS:
         rows = ""
@@ -229,26 +215,21 @@ section{{margin-top:12px}} li{{margin:6px 0 0 18px}}
 .arrows{{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:12px;font-size:.78rem}}
 .up{{color:#4cd07d}} .down{{color:#ff6b6b}} .flat{{color:#9aa0a6}}
 footer{{margin-top:14px}}
-.button{{display:block;margin-top:10px;padding:12px;border:1px solid #3b82f6;border-radius:12px;
-color:#8ab4f8;text-align:center;text-decoration:none;font-size:.9rem}}
 </style>
 </head>
 <body>
 <header>
 <h1>Bend Morning Market Pulse</h1>
 <small>Last updated {html.escape(pacific_now())}</small>
-<div class="rates">{"".join(rate_box(*r) for r in rates)}</div>
-<a class="button" href="{MND_LINK}" target="_blank" rel="noopener">View Live Daily Lender Rates on Mortgage News Daily ↗</a>
+<div class="rates">{rate_box("30-yr", r30)}{rate_box("15-yr", r15)}</div>
 </header>
 <section><h2>Out-the-Door Takeaways</h2><ul>{items}</ul></section>
 {cards}
 <footer class="note">
 Housing data: rolling 3 months, {period}, all residential. MoM compares with the window ending one month earlier.
-Green = up, red = down (not good or bad). <br>
+Green = up, red = down (not good or bad). Rates as of {r30["date"]}.<br>
 Sources: <a style="color:inherit" href="https://www.redfin.com/news/data-center/">Redfin</a>
-(non-commercial use) and
-<a style="color:inherit" href="https://fred.stlouisfed.org/">FRED</a>
-(Freddie Mac; U.S. Treasury yield).
+(non-commercial use) and FRED / Freddie Mac.
 </footer>
 </body>
 </html>
@@ -256,14 +237,14 @@ Sources: <a style="color:inherit" href="https://www.redfin.com/news/data-center/
 
 
 def main():
-    rates = fetch_rates()
-    print("Rates:", rates, flush=True)
+    r30, r15 = mortgage("MORTGAGE30US"), mortgage("MORTGAGE15US")
+    print("Rates:", r30["rate"], r15["rate"], flush=True)
     print("Streaming Redfin market file (~2 GB)...", flush=True)
     market = zip_rows(MARKET)
     print("Streaming Redfin price-drop file (~800 MB)...", flush=True)
     drops = zip_rows(DROPS)
     end, data = summarize(market, drops)
-    page = render(rates, end, data)
+    page = render(r30, r15, end, data)
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(page)
     print("Wrote index.html for period ending", end, flush=True)
