@@ -3,16 +3,13 @@ import csv
 import html
 import io
 import json  # noqa: F401
-import re
 import time
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 ZIPS = ["97701", "97702", "97703"]
 FRED = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
-MND = "https://www.mortgagenewsdaily.com/mortgage-rates/mnd"
-MND_PRODUCTS = [("30 Yr. Fixed", "30-yr fixed"), ("15 Yr. Fixed", "15-yr fixed"), ("30 Yr. FHA", "30-yr FHA"),
-                ("30 Yr. VA", "30-yr VA"), ("30 Yr. Jumbo", "30-yr jumbo")]
+MND_LINK = "https://www.mortgagenewsdaily.com/mortgage-rates/mnd"  # linked only, never fetched
 REDFIN = "https://redfin-public-data.s3.us-west-2.amazonaws.com/redfin_data_center/"
 MARKET = REDFIN + "housing_market/monthly/all_zips.csv"  # all residential
 DROPS = REDFIN + "price_drops/monthly/all_zips.csv"
@@ -61,46 +58,24 @@ def num(value):
         return None
 
 
-def mnd_rates():
-    """Daily rates and 1-day change from the first rate table on the MND page."""
-    request = urllib.request.Request(MND, headers={"User-Agent": "bend-market-pulse"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        page = html.unescape(response.read().decode("utf-8", "replace"))
-    updated = re.search(r"Last Updated:\s*(\d{1,2}/\d{1,2}/\d{2})\b", page).group(1)
-    as_of = datetime.strptime(updated, "%m/%d/%y").date()
-    if (date.today() - as_of).days > 7:
-        raise ValueError(f"MND rates are stale ({as_of})")
-    rates = []
-    for heading, name in MND_PRODUCTS:
-        m = re.search(rf"<th>\s*{re.escape(heading)}\s*</th>\s*<td>\s*([\d.]+)%\s*</td>"
-                      r"\s*<td[^>]*>\s*<span>\s*([+-]?[\d.]+)%", page)
-        rate = float(m.group(1))  # AttributeError here means the page layout changed
-        if not 1 < rate < 20:
-            raise ValueError(f"Implausible {name} rate: {rate}")
-        rates.append((name, rate, float(m.group(2))))
-    return {"rates": rates, "span": "1 day", "as_of": str(as_of), "url": MND,
-            "source": "Mortgage News Daily"}
+def fred_series(series, back):
+    """Latest value, change over `back` observations, and date. Blank days (holidays) are skipped."""
+    with open_text(FRED + series) as f:
+        rows = [(r["observation_date"], num(r[series])) for r in csv.DictReader(f)]
+    rows = [r for r in rows if r[1] is not None]
+    return rows[-1][1], rows[-1][1] - rows[-1 - back][1], rows[-1][0]
 
 
-def fred_rates():
-    """Weekly Freddie Mac averages, with the change over 4 weeks."""
-    rates, dates = [], []
-    for series, name in (("MORTGAGE30US", "30-yr fixed"), ("MORTGAGE15US", "15-yr fixed")):
-        with open_text(FRED + series) as f:
-            rows = [(r["observation_date"], num(r[series])) for r in csv.DictReader(f)]
-        rows = [r for r in rows if r[1] is not None]
-        rates.append((name, rows[-1][1], rows[-1][1] - rows[-5][1]))
-        dates.append(rows[-1][0])
-    return {"rates": rates, "span": "4 wk", "as_of": min(dates),
-            "url": "https://fred.stlouisfed.org/series/MORTGAGE30US", "source": "FRED / Freddie Mac (weekly)"}
-
-
-def mortgage_rates():
-    try:
-        return mnd_rates()
-    except Exception as error:  # network, HTTP or layout change
-        print(f"MND unavailable ({error}); using FRED", flush=True)
-        return fred_rates()
+def fetch_rates():
+    """(name, value, change, span, as-of date) for each rate box."""
+    series = [("MORTGAGE30US", "30-yr fixed (weekly)", 4, "4 wk"),
+              ("MORTGAGE15US", "15-yr fixed (weekly)", 4, "4 wk"),
+              ("DGS10", "10-yr Treasury (daily)", 1, "1 day")]
+    out = []
+    for code, name, back, span in series:
+        value, change, as_of = fred_series(code, back)
+        out.append((name, value, change, span, as_of))
+    return out
 
 
 def zip_rows(url):
@@ -208,11 +183,11 @@ def pacific_now():
     return local.strftime("%b %d, %Y %I:%M %p ") + ("PDT" if dst else "PST")
 
 
-def rate_box(name, rate, change, span):
+def rate_box(name, value, change, span, as_of):
     c = round(change, 2)
     cls, mark = ("up", "▲") if c > 0 else ("down", "▼") if c < 0 else ("flat", "■")
-    return (f'<div class="rate"><small>{name}</small><strong>{rate:.2f}%</strong>'
-            f'<span class="{cls}">{mark} {abs(c):.2f} pt / {span}</span></div>')
+    return (f'<div class="rate"><small>{name}</small><strong>{value:.2f}%</strong>'
+            f'<span class="{cls}">{mark} {abs(c):.2f} pt / {span}</span><br><small>as of {as_of}</small></div>')
 
 
 def render(rates, end, data):
@@ -254,14 +229,16 @@ section{{margin-top:12px}} li{{margin:6px 0 0 18px}}
 .arrows{{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:12px;font-size:.78rem}}
 .up{{color:#4cd07d}} .down{{color:#ff6b6b}} .flat{{color:#9aa0a6}}
 footer{{margin-top:14px}}
+.button{{display:block;margin-top:10px;padding:12px;border:1px solid #3b82f6;border-radius:12px;
+color:#8ab4f8;text-align:center;text-decoration:none;font-size:.9rem}}
 </style>
 </head>
 <body>
 <header>
 <h1>Bend Morning Market Pulse</h1>
 <small>Last updated {html.escape(pacific_now())}</small>
-<div class="rates">{"".join(rate_box(*r, rates["span"]) for r in rates["rates"])}</div>
-<small>Rates: {rates["source"]}, {rates["as_of"]}</small>
+<div class="rates">{"".join(rate_box(*r) for r in rates)}</div>
+<a class="button" href="{MND_LINK}" target="_blank" rel="noopener">View Live Daily Lender Rates on Mortgage News Daily ↗</a>
 </header>
 <section><h2>Out-the-Door Takeaways</h2><ul>{items}</ul></section>
 {cards}
@@ -270,7 +247,8 @@ Housing data: rolling 3 months, {period}, all residential. MoM compares with the
 Green = up, red = down (not good or bad). <br>
 Sources: <a style="color:inherit" href="https://www.redfin.com/news/data-center/">Redfin</a>
 (non-commercial use) and
-<a style="color:inherit" href="{rates["url"]}">{rates["source"]}</a>.
+<a style="color:inherit" href="https://fred.stlouisfed.org/">FRED</a>
+(Freddie Mac; U.S. Treasury yield).
 </footer>
 </body>
 </html>
@@ -278,8 +256,8 @@ Sources: <a style="color:inherit" href="https://www.redfin.com/news/data-center/
 
 
 def main():
-    rates = mortgage_rates()
-    print("Rates:", rates["source"], rates["as_of"], rates["rates"], flush=True)
+    rates = fetch_rates()
+    print("Rates:", rates, flush=True)
     print("Streaming Redfin market file (~2 GB)...", flush=True)
     market = zip_rows(MARKET)
     print("Streaming Redfin price-drop file (~800 MB)...", flush=True)
