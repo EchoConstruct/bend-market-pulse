@@ -1,0 +1,8 @@
+*.gz
+*.tsv
+*.tsv000
+*.csv
+__pycache__/
+*.pyc
+.env*
+.claude/settings.local.json
